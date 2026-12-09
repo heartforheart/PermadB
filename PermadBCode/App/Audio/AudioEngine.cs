@@ -1260,6 +1260,7 @@ public class AudioEngine : IMMNotificationClient, IDisposable
                 if (proc?.ExitCode == 0)
                 {
                     Thread.Sleep(1500);
+                    TryRestartVoicemeeterEngine();
                     PostToAudioThread(() =>
                     {
                         InternalRefreshActiveDevice();
@@ -1272,6 +1273,35 @@ public class AudioEngine : IMMNotificationClient, IDisposable
                 AppLogger.Log($"[FxProperties] audiosrv reload failed: {ex.Message}");
             }
         });
+    }
+
+    private static void TryRestartVoicemeeterEngine()
+    {
+        try
+        {
+            string[] vmNames = { "voicemeeter", "voicemeeterpro", "voicemeeter8", "voicemeeter8x64" };
+            foreach (var name in vmNames)
+            {
+                var procs = Process.GetProcessesByName(name);
+                if (procs.Length > 0)
+                {
+                    var exePath = procs[0].MainModule?.FileName;
+                    if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+                    {
+                        AppLogger.Log($"[FxProperties] Restarting VoiceMeeter audio engine: {exePath} -r");
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = exePath,
+                            Arguments = "-r",
+                            UseShellExecute = false,
+                            CreateNoWindow = true
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        catch { }
     }
 
     private void CheckStaleApoWatchdog(DateTime utcNow, bool hasApoTelemetry, PermadBApoTelemetry telem)
