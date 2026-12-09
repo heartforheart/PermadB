@@ -75,6 +75,19 @@ static class Program
                 try { File.Delete(startMenuLnk); } catch { }
             }
 
+            var commonStartMenuDir = Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms);
+            var commonStartMenuLnk = Path.Combine(commonStartMenuDir, "PermadB.lnk");
+            if (File.Exists(commonStartMenuLnk))
+            {
+                try { File.Delete(commonStartMenuLnk); } catch { }
+            }
+
+            try
+            {
+                Registry.LocalMachine.DeleteSubKeyTree(@"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\PermadB.exe", false);
+            }
+            catch { }
+
             // 4b. Remove User AppData Configuration (ensures clean reinstall)
             try
             {
