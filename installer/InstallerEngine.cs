@@ -780,6 +780,29 @@ public static class InstallerEngine
             {
                 try { p.Kill(); p.WaitForExit(1000); } catch { }
             }
+
+            // 4. Restart VoiceMeeter audio engine if running so virtual ASIO inserts recover automatically
+            Thread.Sleep(1500);
+            string[] vmNames = { "voicemeeter", "voicemeeterpro", "voicemeeter8", "voicemeeter8x64" };
+            foreach (var name in vmNames)
+            {
+                var procs = Process.GetProcessesByName(name);
+                if (procs.Length > 0)
+                {
+                    var exePath = procs[0].MainModule?.FileName;
+                    if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+                    {
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = exePath,
+                            Arguments = "-r",
+                            UseShellExecute = false,
+                            CreateNoWindow = true
+                        });
+                        break;
+                    }
+                }
+            }
         }
         catch (Exception ex)
         {
