@@ -284,6 +284,10 @@ public class AudioEngine : IMMNotificationClient, IDisposable
     private DateTime _lastBypassedAudioTime = DateTime.MinValue;
     private DateTime _lastLogTick = DateTime.MinValue;
     private DateTime _lastFxPropertiesCheck = DateTime.MinValue;
+    private DateTime _lastAudioServiceRestartUtc = DateTime.MinValue;
+    private DateTime _lastStaleApoReloadUtc = DateTime.MinValue;
+    private string? _lastStaleApoDeviceId;
+    private int _staleApoReloadCount = 0;
 
     // 50Hz Side-Channel Peak History for SFX Stream Correlation
     private readonly Dictionary<int, Queue<float>> _sessionPeakQueues = new();
@@ -1131,6 +1135,7 @@ public class AudioEngine : IMMNotificationClient, IDisposable
                             pkeyCompositeSfx, pkeyCompositeMfx, pkeyCompositeEfx, pkeyCompositeOsfx, pkeyCompositeOmfx,
                             pkeySfxModes, pkeyMfxModes, pkeyEfxModes, pkeyDisableSysFx,
                             TargetAudioModes, ensureSysFxEnabled);
+                        ScheduleAudioServiceReload(cleanId);
                         return;
                     }
 
@@ -1224,10 +1229,80 @@ public class AudioEngine : IMMNotificationClient, IDisposable
                     {
                         key.SetValue(pkeyEfxModes, efxModes.Union(TargetAudioModes, StringComparer.OrdinalIgnoreCase).ToArray(), RegistryValueKind.MultiString);
                     }
+                    ScheduleAudioServiceReload(cleanId);
                 }
             }
         }
         catch { }
+    }
+
+    private void ScheduleAudioServiceReload(string cleanEndpointId)
+    {
+        var now = DateTime.UtcNow;
+        if ((now - _lastAudioServiceRestartUtc).TotalSeconds < 30.0) return;
+        _lastAudioServiceRestartUtc = now;
+
+        AppLogger.Log($"[FxProperties] Updated APO registration for {cleanEndpointId}; reloading audiosrv so audiodg.exe loads PermadBApo.dll immediately.");
+        Task.Run(() =>
+        {
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -Command \"Restart-Service -Name audiosrv -Force\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                using var proc = Process.Start(psi);
+                proc?.WaitForExit(10000);
+                AppLogger.Log($"[FxProperties] audiosrv reload finished (exit={proc?.ExitCode}).");
+                if (proc?.ExitCode == 0)
+                {
+                    Thread.Sleep(1500);
+                    PostToAudioThread(() =>
+                    {
+                        InternalRefreshActiveDevice();
+                        InternalEnforceCeiling();
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Log($"[FxProperties] audiosrv reload failed: {ex.Message}");
+            }
+        });
+    }
+
+    private void CheckStaleApoWatchdog(DateTime utcNow, bool hasApoTelemetry, PermadBApoTelemetry telem)
+    {
+        if (!_config.Settings.Enabled || _activeDevice == null || _cachedMeter == null) return;
+
+        string activeId = _activeDevice.ID;
+        if (!string.Equals(_lastStaleApoDeviceId, activeId, StringComparison.OrdinalIgnoreCase))
+        {
+            _lastStaleApoDeviceId = activeId;
+            _staleApoReloadCount = 0;
+        }
+
+        ulong ageMs = hasApoTelemetry ? ((ulong)Environment.TickCount64 - telem.LastProcessTick) : ulong.MaxValue;
+        if (hasApoTelemetry && ageMs < 3000)
+        {
+            _staleApoReloadCount = 0;
+            return;
+        }
+
+        // Only recover when actual audio is playing on the active endpoint while APO telemetry is stale (>10s)
+        float livePeak = 0f;
+        try { livePeak = _cachedMeter.MasterPeakValue; } catch { return; }
+        if (livePeak <= 0.01f || ageMs <= 10000) return;
+
+        if (_staleApoReloadCount >= 2 || (utcNow - _lastStaleApoReloadUtc).TotalSeconds < 120.0) return;
+
+        _staleApoReloadCount++;
+        _lastStaleApoReloadUtc = utcNow;
+        AppLogger.Log($"[Watchdog] Active audio detected (peak={livePeak:F3}) while PermadBApo telemetry is stale ({ageMs}ms) on {activeId}; reloading audiosrv (attempt {_staleApoReloadCount}/2).");
+        ScheduleAudioServiceReload(activeId);
     }
 
     private static readonly string[] StaleSfxMfxBackupValues =
@@ -2026,15 +2101,17 @@ public class AudioEngine : IMMNotificationClient, IDisposable
             var profile = GetActiveProfile();
             bool commandChanged = InternalSendCeilingToApo();
 
+            // Check real-time APO telemetry from audiodg.exe
+            bool hasApoTelemetry = TryReadApoTelemetry(out var telem);
+
             // Periodically ensure active device FxProperties are configured (30s, zero-exception read-only first)
+            // and verify the APO is actually ticking when audio is playing (self-healing stale-APO watchdog).
             if ((utcNow - _lastFxPropertiesCheck).TotalSeconds >= 30.0)
             {
                 _lastFxPropertiesCheck = utcNow;
                 EnsureActiveDeviceFxProperties();
+                CheckStaleApoWatchdog(utcNow, hasApoTelemetry, telem);
             }
-
-            // Check real-time APO telemetry from audiodg.exe
-            bool hasApoTelemetry = TryReadApoTelemetry(out var telem);
 
             bool uiVisible = _uiVisible;
             bool webUiActive = HasWebUiConsumer();
